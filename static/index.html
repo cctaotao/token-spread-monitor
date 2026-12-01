@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tegun 代币价差 & 异动监控</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app" id="app">
+    <header class="topbar">
+      <div class="brand">
+        <div class="logo" aria-hidden="true">T</div>
+        <div class="brand-text">
+          <h1>Tegun 代币价差 &amp; 异动监控</h1>
+          <p class="subtitle">CEX↔CEX / DEX↔CEX 实时价差 · 高波动与疑似砸盘扫描</p>
+        </div>
+      </div>
+      <div class="top-meta">
+        <div class="live-pill" id="livePill">
+          <span class="pulse"></span>
+          <span id="liveLabel">正在连接…</span>
+        </div>
+        <div class="scan-time">
+          <span class="k">最近扫描</span>
+          <span class="v" id="scanTime">—</span>
+        </div>
+        <label class="refresh-ctl">
+          <span>自动刷新</span>
+          <select id="refreshInterval">
+            <option value="0">关闭</option>
+            <option value="15">15 秒</option>
+            <option value="30" selected>30 秒</option>
+            <option value="60">60 秒</option>
+          </select>
+        </label>
+        <button type="button" class="btn btn-primary" id="btnRefresh">刷新扫描</button>
+      </div>
+    </header>
+
+    <section class="kpis" id="kpis">
+      <article class="kpi" data-key="opps">
+        <div class="kpi-label">命中套利机会</div>
+        <div class="kpi-value" id="kpiOpps">—</div>
+        <div class="kpi-sub">价差 ≥ 当前阈值</div>
+      </article>
+      <article class="kpi" data-key="max">
+        <div class="kpi-label">最高实时价差</div>
+        <div class="kpi-value accent" id="kpiMax">—</div>
+        <div class="kpi-sub" id="kpiMaxSub">按当前筛选计算</div>
+      </article>
+      <article class="kpi" data-key="dexcex">
+        <div class="kpi-label">DEX↔CEX 机会</div>
+        <div class="kpi-value" id="kpiDexCex">—</div>
+        <div class="kpi-sub">链上池子 vs 中心化交易所</div>
+      </article>
+      <article class="kpi" data-key="cexcex">
+        <div class="kpi-label">CEX↔CEX 机会</div>
+        <div class="kpi-value" id="kpiCexCex">—</div>
+        <div class="kpi-sub">跨所现货价差</div>
+      </article>
+      <article class="kpi warn" data-key="alerts">
+        <div class="kpi-label">疑似异动 / 高波动</div>
+        <div class="kpi-value danger" id="kpiAlerts">—</div>
+        <div class="kpi-sub">砸盘、高换手、同名风险</div>
+      </article>
+    </section>
+
+    <section class="status-strip" id="statusStrip">
+      <div class="strip-group" id="exStatus"></div>
+      <div class="strip-div"></div>
+      <div class="strip-group" id="chainStatus"></div>
+    </section>
+
+    <section class="filters">
+      <div class="mode-tabs" id="modeTabs" role="tablist">
+        <button type="button" class="tab active" data-mode="all">全部</button>
+        <button type="button" class="tab" data-mode="dex-cex">DEX ↔ CEX</button>
+        <button type="button" class="tab" data-mode="cex-cex">CEX ↔ CEX</button>
+      </div>
+      <label class="field">
+        <span>最低价差 %</span>
+        <input type="number" id="minSpread" value="3" min="0" step="0.1" list="spreadPresets" />
+        <datalist id="spreadPresets">
+          <option value="1"></option>
+          <option value="3"></option>
+          <option value="5"></option>
+          <option value="10"></option>
+        </datalist>
+      </label>
+      <div class="field checks" id="exChecks">
+        <span>交易所</span>
+        <div class="check-row"></div>
+      </div>
+      <div class="field checks" id="chainChecks">
+        <span>链</span>
+        <div class="check-row"></div>
+      </div>
+      <label class="field">
+        <span>最低流动性 $</span>
+        <input type="number" id="minLiq" value="50000" min="0" step="1000" />
+      </label>
+      <label class="field">
+        <span>最低 24h 成交额 $</span>
+        <input type="number" id="minVol" value="50000" min="0" step="1000" />
+      </label>
+      <label class="field search">
+        <span>搜索代币</span>
+        <input type="search" id="tokenSearch" placeholder="如 BTC、PEPE、合约…" autocomplete="off" />
+      </label>
+      <label class="toggle">
+        <input type="checkbox" id="hideCollision" checked />
+        <span>隐藏同名风险(&gt;100%)</span>
+      </label>
+    </section>
+
+    <main class="table-card">
+      <div class="table-meta">
+        <span id="rowCount">等待扫描结果…</span>
+        <span class="hint">点击行查看价差拆解与跳转链接 · 列头可排序</span>
+      </div>
+      <div class="table-scroll">
+        <table id="grid">
+          <thead>
+            <tr>
+              <th data-sort="symbol">代币 / 交易对</th>
+              <th data-sort="mode">模式</th>
+              <th data-sort="spread_pct" class="num">价差 %</th>
+              <th data-sort="buy">买入端 (低价)</th>
+              <th data-sort="sell">卖出端 (高价)</th>
+              <th data-sort="liquidity_usd" class="num">流动性 / 24h 成交量</th>
+              <th data-sort="change_5m" class="num">5m / 1h 异动 &amp; 换手</th>
+              <th data-sort="tags">风险 / 信号</th>
+              <th class="act">操作</th>
+            </tr>
+          </thead>
+          <tbody id="gridBody">
+            <tr class="empty"><td colspan="9">正在拉取实时行情，首次扫描约需数秒…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </main>
+  </div>
+
+  <div class="backdrop" id="backdrop" hidden></div>
+  <aside class="drawer" id="drawer" hidden>
+    <div class="drawer-head">
+      <div>
+        <div class="drawer-kicker" id="drawerKicker">详情</div>
+        <h2 id="drawerTitle">—</h2>
+      </div>
+      <button type="button" class="icon-btn" id="drawerClose" aria-label="关闭">×</button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </aside>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
