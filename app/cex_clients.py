@@ -308,8 +308,19 @@ async def fetch_exchange(client: httpx.AsyncClient, name: str) -> ExchangeStatus
     return ExchangeStatus(name=name, connected=False, error=last_error)
 
 
-async def fetch_all_cex(client: httpx.AsyncClient) -> list[ExchangeStatus]:
+async def fetch_all_cex(
+    client: httpx.AsyncClient, enabled: list[str] | None = None
+) -> list[ExchangeStatus]:
     import asyncio
 
-    results = await asyncio.gather(*[fetch_exchange(client, name) for name in EXCHANGE_ORDER])
-    return list(results)
+    enabled_set = set(enabled) if enabled is not None else set(EXCHANGE_ORDER)
+    to_fetch = [name for name in EXCHANGE_ORDER if name in enabled_set]
+    fetched = await asyncio.gather(*[fetch_exchange(client, name) for name in to_fetch]) if to_fetch else []
+    by_name = {ex.name: ex for ex in fetched}
+    out: list[ExchangeStatus] = []
+    for name in EXCHANGE_ORDER:
+        if name in by_name:
+            out.append(by_name[name])
+        else:
+            out.append(ExchangeStatus(name=name, connected=False, error="已在设置中关闭"))
+    return out

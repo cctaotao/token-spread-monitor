@@ -408,11 +408,14 @@ def _dedupe_pools(pools: list[DexPool]) -> list[DexPool]:
 
 
 async def fetch_all_dex(
-    client: httpx.AsyncClient, extra_queries: list[str] | None = None
+    client: httpx.AsyncClient,
+    extra_queries: list[str] | None = None,
+    enabled: list[str] | None = None,
 ) -> tuple[list[DexPool], list[ChainStatus]]:
+    enabled_keys = [k for k in CHAINS if enabled is None or k in set(enabled)]
     sem = asyncio.Semaphore(3)
     gt_results, ds_result = await asyncio.gather(
-        asyncio.gather(*[_fetch_gt_chain(client, key, sem) for key in CHAINS]),
+        asyncio.gather(*[_fetch_gt_chain(client, key, sem) for key in enabled_keys]),
         _fetch_ds_lists(client, extra_queries=extra_queries),
     )
     ds_pools, ds_sources, ds_err = ds_result
@@ -421,12 +424,27 @@ async def fetch_all_dex(
     for chain_key, pools, latency, err in gt_results:
         by_chain[chain_key].extend(pools)
         gt_meta[chain_key] = (latency, err, len(pools))
+    enabled_set = set(enabled_keys)
     for p in ds_pools:
-        by_chain[p.chain].append(p)
+        if p.chain in enabled_set:
+            by_chain[p.chain].append(p)
 
     all_pools: list[DexPool] = []
     statuses: list[ChainStatus] = []
     for chain_key, meta in CHAINS.items():
+        if chain_key not in enabled_set:
+            statuses.append(
+                ChainStatus(
+                    chain=chain_key,
+                    label=meta["label"],
+                    connected=False,
+                    error="已在设置中关闭",
+                    pool_count=0,
+                    latency_ms=None,
+                    sources=[],
+                )
+            )
+            continue
         pools = _dedupe_pools(by_chain[chain_key])
         all_pools.extend(pools)
         latency, err, gt_count = gt_meta.get(chain_key, (None, "未返回", 0))

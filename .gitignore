@@ -4,3 +4,4 @@ __pycache__/
 .Python
 .DS_Store
 *.log
+config.json

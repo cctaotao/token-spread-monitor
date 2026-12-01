@@ -19,13 +19,14 @@
 
 | 模块 | 职责 |
 | --- | --- |
-| `app/main.py` | FastAPI。`/` 返回 `static/index.html`，`/static` 挂静态文件。启动时 `asyncio.create_task(scanner.loop())`，关闭时 cancel 该任务。 |
-| `app/cex_clients.py` | 五家 CEX 的 USDT 现货 ticker。并行拉取，解析成 `CexTicker`，失败则 `ExchangeStatus.connected = False`。 |
-| `app/dex_clients.py` | GeckoTerminal 与 DexScreener。解析成 `DexPool`，按链去重，给出 `ChainStatus`。 |
-| `app/scanner.py` | 唯一的 `Scanner` 单例。持有内存中的 `snapshot`，约每 45 秒扫一次，拼 CEX↔CEX / DEX↔CEX / DEX异动 行。 |
-| `static/index.html` + `styles.css` + `app.js` | 深色单页。脚本只请求本机 API，筛选和排序都在浏览器里做。 |
+| `app/main.py` | FastAPI。`/` 返回 `static/index.html`，`/static` 挂静态文件。启动时 `asyncio.create_task(scanner.loop())`，关闭时 cancel 该任务。提供 `/api/config` 读写设置。 |
+| `app/config.py` | 默认参数、校验、读写项目根目录的 `config.json`。进程内单例 `settings`，保存后立即用于下一次扫描，无需重启。 |
+| `app/cex_clients.py` | 五家 CEX 的 USDT 现货 ticker。并行拉取，解析成 `CexTicker`，失败则 `ExchangeStatus.connected = False`。可按设置只拉启用的交易所。 |
+| `app/dex_clients.py` | GeckoTerminal 与 DexScreener。解析成 `DexPool`，按链去重，给出 `ChainStatus`。可按设置只拉启用的链。 |
+| `app/scanner.py` | 唯一的 `Scanner` 单例。持有内存中的 `snapshot`，按配置的间隔扫一次（默认 45 秒），拼 CEX↔CEX / DEX↔CEX / DEX异动 行。 |
+| `static/index.html` + `styles.css` + `app.js` | 深色单页。脚本只请求本机 API，筛选和排序都在浏览器里做。设置抽屉通过 `/api/config` 读写参数。 |
 
-数据在内存里，没有数据库，也没有跨进程共享。`snapshot` 被整体替换；`get_snapshot()` 返回浅拷贝，并写入当前的 `scanning` 标志。
+扫描快照在内存里，没有数据库。设置持久化到 `config.json`（已被 git 忽略；仓库提供 `config.example.json`）。`snapshot` 被整体替换；`get_snapshot()` 返回浅拷贝，并写入当前的 `scanning` 标志。
 
 ```mermaid
 flowchart TB
@@ -38,11 +39,14 @@ flowchart TB
     Snap["GET /api/snapshot"]
     Refresh["GET|POST /api/refresh"]
     ScanApi["GET /api/scan"]
+    CfgGet["GET /api/config"]
+    CfgPost["POST /api/config 与 /reset"]
   end
   subgraph core [app/scanner.py Scanner]
-    Loop["loop：立即扫一次，之后每 45 秒"]
+    Loop["loop：立即扫一次，之后按配置间隔"]
     Build["build_cex_cex + build_dex_rows"]
     Mem["snapshot 内存"]
+    Settings["settings / config.json"]
   end
   subgraph src [公开接口]
     Cex["cex_clients.fetch_all_cex"]
@@ -50,10 +54,15 @@ flowchart TB
   end
   Script -->|定时与启动轮询| Snap
   Script -->|手动刷新| Refresh
+  Script -->|设置面板| CfgGet
+  Script -->|保存 / 恢复默认| CfgPost
   Health --> Mem
   Snap --> Mem
+  CfgGet --> Settings
+  CfgPost --> Settings
   Refresh -->|未在扫描时 create_task| Loop
   ScanApi -->|wait=true 时 await scan| Loop
+  Loop --> Settings
   Loop --> Cex
   Loop --> Dex
   Cex --> Build
@@ -65,11 +74,11 @@ flowchart TB
 
 1. `async with self.lock`。若 `scanning` 已为真，直接返回当前快照。
 2. 建一个 `httpx.AsyncClient`（`max_connections=20`，`max_keepalive_connections=10`，User-Agent 为 `TegunSpreadMonitor/1.0`）。
-3. `fetch_all_cex`。
+3. `settings.get()` 取当前配置，再 `fetch_all_cex(enabled=…)`，未启用的交易所不发请求，状态为「已在设置中关闭」。
 4. 用 CEX 结果挑最多 18 个高成交符号，作为 DexScreener 的额外搜索词。
-5. `fetch_all_dex`。
-6. 用固定门槛 `min_volume = 50000`、`min_liquidity = 50000`、`min_spread = 1.0` 生成行，合并后按价差降序（无价差的行排在后面）。
-7. 写入 `snapshot`。异常时：从未成功过则换成失败快照；已有成功结果则保留上一份，只改 `message`。
+5. `fetch_all_dex(enabled=…)`，未启用的链同样跳过拉取。
+6. 用配置里的 `min_volume_usd`、`min_liquidity_usd`、`scan_min_spread_pct` 生成行，合并后按价差降序（无价差的行排在后面）。`stats` 里的「机会」按 `display_min_spread_pct` 计数。快照带上本轮使用的 `scan_config`。
+7. 写入 `snapshot`。异常时：从未成功过则换成失败快照；已有成功结果则保留上一份，只改 `message`。循环间隔在每次睡眠前重读 `refresh_interval_sec`。
 
 ## 3. 数据源
 
@@ -160,20 +169,34 @@ DEX 先选 focus 代币（`pick_focus`）：
 
 对照 CEX 时先用 `focus_symbol` 查盘口，没有再查 `map_to_cex_symbol(focus_symbol)`。匹配是**符号字符串**，不是合约地址与 CEX 币种的对应表。
 
-### 4.3 过滤与默认阈值
+### 4.3 过滤与默认可调阈值
 
-扫描写入快照时使用：
+下列参数都在看板「设置」里可改，由 `app/config.py` 校验并写入 `config.json`。保存后下一次扫描生效，无需重启。括号内为默认值。
 
-| 门槛 | 值 | 作用 |
-| --- | --- | --- |
-| `SCAN_MIN_SPREAD` | 1% | 低于此价差的 CEX↔CEX 不入库。DEX 侧「可用池」为价差 ≥ 1%，或命中 `_sharp_move`。 |
-| `min_volume` | $50,000 | CEX ticker 的 24h 成交额低于此值不进盘口。 |
-| `min_liquidity` | $50,000 | DEX 池 TVL 低于此值不参与建行。 |
-| DEX 24h 成交额 | $10,000 | 当前参数下 `max(10000, min(min_volume, 50000) × 0.2) = 10000`。有 CEX 盘口但池子 24h 额低于该值时，不生成 DEX↔CEX，只可能走 DEX异动。 |
-| 统计里的「机会」 | ≥ 3% | `stats.opportunities` / `dex_cex` / `cex_cex` 只数价差 ≥ 3% 的行。1%～3% 的行仍在 `rows` 里。 |
-| 前端默认最低价差 | 3% | `static/index.html` 的 `#minSpread` 默认 3，只影响浏览器筛选。 |
-| 前端默认流动性 / 24h 额 | $50,000 | `#minLiq`、`#minVol`。在后端门槛之上再滤一次。 |
-| 隐藏同名风险 | 价差 > 100% | 复选框默认勾选。常量 `HIDE_SPREAD = 100` 在 `scanner.py` 中定义后**没有被读取**，隐藏逻辑只在前端。 |
+| 字段 | 默认 | 范围 | 作用 |
+| --- | --- | --- | --- |
+| `min_liquidity_usd` | $50,000 | 0～1,000,000,000 | DEX 池 TVL 低于此值不参与建行。 |
+| `min_volume_usd` | $50,000 | 0～1,000,000,000 | CEX ticker 的 24h 成交额低于此值不进盘口。 |
+| `scan_min_spread_pct` | 1% | 0～1000 | 低于此价差的 CEX↔CEX 不入库。DEX 侧「可用池」为价差达到此值，或命中 `_sharp_move`。 |
+| `display_min_spread_pct` | 3% | 0～1000 | 表格与 KPI 的默认筛选；`stats.opportunities` / `dex_cex` / `cex_cex` 也按此计数。介于扫描下限和显示阈值之间的行仍在 `rows` 里。 |
+| `dump_5m_pct` | -10% | -100～0 | 5 分钟涨跌幅低于此值时打「疑似砸盘」。 |
+| `dump_1h_pct` | -20% | -100～0 | 1 小时涨跌幅低于此值时打「疑似砸盘」。CEX 行把 24h 涨跌幅传入此比较。 |
+| `dump_24h_pct` | -15% | -100～0 | CEX 建行时，所选 24h 涨跌幅低于此值则补打砸盘标签。 |
+| `extreme_spread_pct` | 50% | 1～10,000 | 价差高于此值打「同名风险/核对合约」。 |
+| `hide_spread_pct` | 100% | 1～10,000 | 仅前端：勾选「隐藏同名风险」后隐藏价差超过此值的行。 |
+| `high_turnover_5m` | 0.30 | 0～100 | 5 分钟成交 / TVL 达此倍数时打「高波动LP」，也用于 `_sharp_move`。 |
+| `high_turnover_1h` | 1.0 | 0～100 | 1 小时成交 / TVL 达此倍数时打「高波动LP」。 |
+| `high_move_5m_pct` | 10% | 0～1000 | 5 分钟涨跌绝对值达此值视为急涨急跌（DEX 异动 / `_sharp_move`）。 |
+| `high_move_1h_pct` | 15% | 0～1000 | 1 小时涨跌绝对值达此值同上。 |
+| `refresh_interval_sec` | 45 | 15～600 | 后台自动重扫间隔（秒）。建议 ≥ 30，低于 30 仍接受但会返回警告。 |
+| `enabled_exchanges` | 全部五家 | 非空子集 | 关闭的交易所不拉取，状态为「已在设置中关闭」。 |
+| `enabled_chains` | 全部五条链 | 非空子集 | 关闭的链不拉取。 |
+
+DEX 形成 DEX↔CEX 报价还要求池子 24h 成交额 ≥ `max(10000, min_volume_usd × 0.2)`。按默认成交额门槛，该值为 $10,000。不满足时只可能走 DEX异动。
+
+未在设置中暴露、仍写在 `scanner.py` 里的辅助常数：价差 ≥ 20 且 5 分钟 ≤ -8 也打砸盘；`abs(change_5m) ≥ 8` 且 5 分钟换手 ≥ 0.10 也打高波动 LP；CEX 在 `15 ≤ 价差 ≤ extreme_spread_pct` 时打「建议核对合约」。
+
+筛选栏里的流动性、成交额、价差、交易所和链是浏览时的二次过滤，保存设置后会与配置同步。把筛选放宽到扫描门槛以下不会出现新行。
 
 CEX↔CEX 行的 `volume_24h` 是入选 venue 成交额之和，`min_venue_volume` 是其中的最小值。24h 涨跌幅取各所涨跌幅里**绝对值最大**的那一个。
 
@@ -193,29 +216,29 @@ CEX↔CEX 行的 `volume_24h` 是入选 venue 成交额之和，`min_venue_volum
 
 满足任一条件即添加 `高危异动/疑似砸盘`：
 
-- `change_5m <= -10`（`DUMP_5M`）
-- `change_1h <= -20`（`DUMP_1H`）
-- 价差 `>= 20` 且 `change_5m <= -8`
+- `change_5m <= dump_5m_pct`（默认 -10）
+- `change_1h <= dump_1h_pct`（默认 -20）
+- 价差 `>= 20` 且 `change_5m <= -8`（辅助规则，未进设置）
 
 DEX 行传入的是池子真实的 5 分钟 / 1 小时涨跌幅。
 
-CEX 行调用时 5 分钟参数为 `None`，1 小时参数传入的是上面选出的 **24 小时**涨跌幅。因此 CEX 行不会走到「5 分钟 ≤ -10」和「价差 ≥ 20 且 5 分钟 ≤ -8」。24 小时涨跌幅 `<= -20` 会从 1 小时这条规则命中。建行处还有一条：该 24 小时涨跌幅 `<= -15` 且尚未打上砸盘标签时，补打同一标签。合在一起，CEX 行在所选 24 小时涨跌幅 `<= -15%` 时带砸盘标签。
+CEX 行调用时 5 分钟参数为 `None`，1 小时参数传入的是上面选出的 **24 小时**涨跌幅。因此 CEX 行不会走到「5 分钟」和「价差 ≥ 20 且 5 分钟 ≤ -8」这两条。24 小时涨跌幅 ≤ `dump_1h_pct` 会从 1 小时这条规则命中。建行处还有一条：该 24 小时涨跌幅 ≤ `dump_24h_pct`（默认 -15）且尚未打上砸盘标签时，补打同一标签。按默认值，CEX 行在所选 24 小时涨跌幅 `<= -15%` 时带砸盘标签。
 
 ### 5.3 高波动 LP
 
 仅 `is_dex=True` 时判断，命中则添加 `高波动LP`：
 
-- `volume_5m / TVL >= 0.30`（`HIGH_TURNOVER_5M`）
-- `volume_1h / TVL >= 1.0`（`HIGH_TURNOVER_1H`）
-- `abs(change_5m) >= 8` 且 `volume_5m / TVL >= 0.10`（换手缺失时按 0，这条不成立）
+- `volume_5m / TVL >= high_turnover_5m`（默认 0.30）
+- `volume_1h / TVL >= high_turnover_1h`（默认 1.0）
+- `abs(change_5m) >= 8` 且 `volume_5m / TVL >= 0.10`（辅助规则，未进设置；换手缺失时按 0，这条不成立）
 
 CEX↔CEX 行 `is_dex=False`，不会得到这个标签。
 
 ### 5.4 同名风险与「建议核对合约」
 
-- 价差 `> 50`（`EXTREME_SPREAD`）时添加 `同名风险/核对合约`。
-- CEX↔CEX 另有：`15 <= 价差 <= 50` 时添加 `建议核对合约`。价差大于 50 时已有同名标签，不再加这一条。
-- DEX 行若被标成 ticker 碰撞（`_collision`），无论价差是否超过 50，都加 `同名风险/核对合约`。
+- 价差 `> extreme_spread_pct`（默认 50）时添加 `同名风险/核对合约`。
+- CEX↔CEX 另有：`15 <= 价差 <= extreme_spread_pct` 时添加 `建议核对合约`。价差已超过极端阈值时已有同名标签，不再加这一条。
+- DEX 行若被标成 ticker 碰撞（`_collision`），无论价差是否超过极端阈值，都加 `同名风险/核对合约`。
 
 碰撞判定（只在「有 CEX 盘口且 DEX 24h 额达到 $10,000」的池子上计算）：
 
@@ -252,7 +275,7 @@ CEX↔CEX 行 `is_dex=False`，不会得到这个标签。
 
 ## 6. HTTP API
 
-服务进程即 `app.main:app`。除健康检查外，下面几个接口都返回扫描快照 JSON。
+服务进程即 `app.main:app`。健康检查、配置接口和扫描快照接口如下。扫描类接口返回快照 JSON。
 
 ### 6.1 `GET /api/health`
 
@@ -277,7 +300,8 @@ CEX↔CEX 行 `is_dex=False`，不会得到这个标签。
 | `exchanges[]` | `name`、`connected`、`endpoint`、`error`、`latency_ms`、`raw_count`、`usdt_count`、`symbol_count` |
 | `chains[]` | `chain`、`label`、`connected`、`error`、`pool_count`、`latency_ms`、`sources`（`geckoterminal` / `dexscreener`） |
 | `rows[]` | 见下表 |
-| `stats` | `cex_symbols`（各所 `symbol_count` 之和）、`dex_pools`（去重后的池子总数，含未入行的）、`opportunities`、`dex_cex`、`cex_cex`、`alerts`、`max_spread`、`cex_connected`、`cex_total`、`chain_connected`、`chain_total` |
+| `stats` | `cex_symbols`（各所 `symbol_count` 之和）、`dex_pools`（去重后的池子总数，含未入行的）、`opportunities`、`dex_cex`、`cex_cex`、`alerts`、`max_spread`、`cex_connected`、`cex_total`、`chain_connected`、`chain_total`。机会计数使用本轮的 `display_min_spread_pct`。 |
+| `scan_config` | 本轮扫描实际使用的完整配置对象 |
 
 行字段：`id`、`symbol`、`pair`、`mode`、`spread_pct`（DEX异动为 `null`）、`buy`、`sell`、`liquidity_usd`、`volume_24h`、`min_venue_volume`、`change_5m`、`change_1h`、`change_24h`、`vol_tvl_5m`、`vol_tvl_1h`、`turnover_24h`、`tags`、`venues`、`dex`、`token_address`、`note`。
 
@@ -300,13 +324,42 @@ DEX venue：`venue` 为 `{dex名} ({链名})`，`venue_type=dex`，另有 `dex`�
 - `wait=true` 且已经在扫：每 0.5 秒看一次，最多 120 次（60 秒），直到 `scanning` 为假且 `ready` 为真，然后返回快照。到点仍在扫也会返回当时的快照。此分支自己不再调用 `scan()`。
 - `wait=true` 且当前没在扫：无论是否已有结果，都 `await scanner.scan()`，返回新快照。
 
-前端没有调用 `/api/scan`。页面启动和自动刷新只用 `/api/snapshot`，手动按钮用 `POST /api/refresh`。
+前端没有调用 `/api/scan`。页面启动和自动刷新只用 `/api/snapshot`，手动按钮以及保存设置之后用 `POST /api/refresh`。
+
+### 6.5 `GET /api/config`
+
+返回当前生效的设置，不触发扫描。主要字段：
+
+| 字段 | 含义 |
+| --- | --- |
+| `ok` | `true` |
+| `config` | 当前参数 |
+| `defaults` | 代码内默认值，供「恢复默认」对照 |
+| `schema` | 每个字段的中文标签、单位、范围、分组和说明 |
+| `options` | 可选交易所名称，以及链 `{id, label}` |
+| `persisted` | 是否已成功从 `config.json` 读入 |
+| `path` | 相对项目根的文件名 `config.json` |
+| `warnings` | 例如间隔短于 30 秒，或本地文件损坏已回退默认值 |
+
+### 6.6 `POST /api/config`
+
+请求体为配置对象，可只传要改的字段，其余沿用当前值。也接受包一层 `{ "config": {…} }`。未知字段、超范围、非数字、空的交易所/链列表都会返回 HTTP 400：
+
+```json
+{ "ok": false, "errors": { "min_liquidity_usd": "「最低 DEX 流动性」须在 0～1000000000 之间" }, "message": "设置未保存：…", "config": { } }
+```
+
+400 响应里的 `config` 仍是保存前的当前值。成功则写入 `config.json`，更新内存中的 `settings`，返回与 GET 相同的完整载荷，并带 `message: 设置已保存，将用于下一次扫描`。`refresh_interval_sec < 30` 时仍保存，但 `warnings` 里会提示限流风险。
+
+### 6.7 `POST /api/config/reset`
+
+把全部字段恢复为默认值，写入 `config.json`，返回完整载荷和 `message: 已恢复默认设置`。
 
 ## 7. 前端 UI 结构与交互
 
 `index.html` 语言为 `zh-CN`。`styles.css` 把视口做成五行网格：顶栏、KPI、状态条、筛选、表格。宽度不超过 1200px 时顶栏高度改为自动，KPI 改为三列，筛选条允许换行。右侧抽屉默认 `hidden`，打开时加遮罩。
 
-顶栏：标题、连接状态胶囊、最近扫描时间、自动刷新下拉（关闭 / 15 秒 / 30 秒 / 60 秒，默认 30 秒）、按钮「刷新扫描」。
+顶栏：标题、连接状态胶囊、最近扫描时间、自动刷新下拉（关闭 / 15 秒 / 30 秒 / 60 秒，默认 30 秒，只拉快照不触发重扫）、按钮「设置」和「刷新扫描」。
 
 KPI 五块：命中套利机会、最高实时价差、DEX↔CEX 机会、CEX↔CEX 机会、疑似异动/高波动。数字按**当前筛选后的行**重算，不用 `stats`。机会只数非 DEX异动且价差达到最低价差的行。告警行是 DEX异动，或标签文本里含「砸盘」「高波动」「同名」的行。
 
@@ -315,7 +368,7 @@ KPI 五块：命中套利机会、最高实时价差、DEX↔CEX 机会、CEX↔
 筛选（全部在浏览器内，不回传服务器）：
 
 - 模式页签：`全部`、`DEX ↔ CEX`、`CEX ↔ CEX`。没有 DEX异动页签，这类行只在「全部」里出现。
-- 最低价差，默认 3，预设 1 / 3 / 5 / 10。DEX异动不套用价差门槛。
+- 最低价差，默认取设置中的 `display_min_spread_pct`（3），预设 1 / 3 / 5 / 10。DEX异动不套用价差门槛。
 - 交易所、链多选，默认全选。CEX↔CEX 要求选中的交易所有 venue 命中；DEX异动只看链；DEX↔CEX 要求 CEX 腿和 DEX 腿各自通过对应筛选。
 - 最低流动性、最低 24h 成交额，默认 50000。CEX↔CEX 用各 venue 24h 额的最小值。DEX↔CEX 要求 TVL、池子 24h 额，以及 CEX venue 24h 额的最大值都达到门槛。DEX异动只检查 TVL。
 - 搜索：符号、交易对、代币地址、池子地址、买卖 venue 名称，子串、不区分大小写。
@@ -325,7 +378,9 @@ KPI 五块：命中套利机会、最高实时价差、DEX↔CEX 机会、CEX↔
 
 点击行或「详情」打开抽屉：价差公式 `(卖出价 − 买入价) / 买入价 × 100`、买卖端、流动性、成交量、5m/1h、换手、链与 DEX、代币合约、池子地址、各 venue 报价表，以及 CEX / DexScreener / GeckoTerminal 外链。关闭方式为按钮、遮罩或 Escape。
 
-`app.js` 在启动时请求 `/api/snapshot`，若尚未 `ready` 则每 700ms 再拉，最多约 60 秒。自动刷新只重复拉快照，不触发后端立即重扫（后端自己每 45 秒扫）。手动刷新 `POST /api/refresh` 后每 800ms 拉快照，直到 `ready` 且不在扫描，或满 45 秒。
+`app.js` 启动时先 `GET /api/config` 填设置表单并同步筛选栏，再请求 `/api/snapshot`；若尚未 `ready` 则每 700ms 再拉，最多约 60 秒。自动刷新只重复拉快照，不触发后端立即重扫（后端按 `refresh_interval_sec` 循环，默认 45 秒）。手动刷新或保存/恢复设置后 `POST /api/refresh`，再每 800ms 拉快照，直到 `ready` 且不在扫描，或满 45 秒。
+
+「设置」打开右侧抽屉（与详情抽屉共用遮罩，互斥显示）。分组为扫描门槛、异动与风险、刷新与范围。保存会校验、写入 `config.json`、弹出成功或失败提示，并触发一次新扫描。恢复默认调用 `POST /api/config/reset` 后同样重扫。输入不合法时字段旁显示后端返回的中文错误，抽屉保持打开。
 
 ## 8. 限流与容错
 
@@ -337,11 +392,11 @@ KPI 五块：命中套利机会、最高实时价差、DEX↔CEX 机会、CEX↔
 - GeckoTerminal：5 链 × 3 URL = 15 次，并发 3。
 - DexScreener：3 个列表 URL 串行；搜索词 6 个固定词再加最多 18 个 CEX 符号，并发 5；代币地址每链最多 25 个，去重后按 30 个一批串行。
 
-这些调用每 45 秒重复。GeckoTerminal 与 DexScreener 的免费额度不在代码里，429 只变成错误字符串并跳过该 URL。下一轮仍按原间隔立刻再打，没有冷却。
+这些调用按 `refresh_interval_sec`（默认 45 秒）重复。关闭部分链或交易所会减少请求。GeckoTerminal 与 DexScreener 的免费额度不在代码里，429 只变成错误字符串并跳过该 URL。下一轮仍按原间隔立刻再打，没有冷却。设置里建议间隔不少于 30 秒，因为 GeckoTerminal 免费额度约 30 次/分钟。
 
 超时：CEX 25 秒；DEX 默认 20 秒；DexScreener 代币批量 25 秒。没有整轮扫描的总超时。`/api/scan?wait=true` 在「已经在扫」时最多再等 60 秒。
 
-单家交易所或单个 URL 失败时，其余数据照常进入快照，对应状态为未连接或池子数为 0。`scan()` 自身抛出未捕获异常时，有历史快照就继续显示它，并改 `message`；循环里的异常被吞掉，45 秒后继续。并发的第二次 `scan()` 看到 `scanning` 为真就返回旧快照，不会排队。
+单家交易所或单个 URL 失败时，其余数据照常进入快照，对应状态为未连接或池子数为 0。在设置中关闭的交易所或链不发请求，状态为「已在设置中关闭」。`scan()` 自身抛出未捕获异常时，有历史快照就继续显示它，并改 `message`；循环里的异常被吞掉，按当前间隔继续。并发的第二次 `scan()` 看到 `scanning` 为真就返回旧快照，不会排队。
 
 `/api/refresh` 在检查 `scanning` 和真正进入 `scan()` 加锁之间没有原子保证；锁内的第二次调用会空返回。
 
@@ -353,8 +408,8 @@ KPI 五块：命中套利机会、最高实时价差、DEX↔CEX 机会、CEX↔
 - 不拉订单簿，不用深度估算可成交量。
 - DEX 的 USD 价与 CEX 的 USDT 价直接相减，没有稳定币脱锚修正。DexScreener 上 focus 不在 base 的池子被丢弃。
 - 池子来自 trending、前两页 pools、boost/profile 和符号搜索，不是全市场枚举。同一地址只留 TVL 较高的那份报价。
-- 后端保留 1% 以上的价差，界面默认从 3% 起显示。`HIDE_SPREAD` 未被使用。
-- 自动刷新与后端 45 秒循环互相独立，界面可能在两次扫描之间重复拉到同一份快照。
+- 后端按 `scan_min_spread_pct`（默认 1%）保留价差，界面默认从 `display_min_spread_pct`（3%）起显示。隐藏同名风险使用 `hide_spread_pct`（默认 100%），只在前端生效。
+- 自动刷新与后端扫描循环互相独立，界面可能在两次扫描之间重复拉到同一份快照。
 - 快照只在进程内存中，重启即丢失。接口没有鉴权。
 - CEX 建行把 24 小时涨跌幅传进了 `_tags_for` 的 1 小时参数，CEX 砸盘标签实际比较的是 24 小时涨跌幅（门槛 -15% / -20%），没有 5 分钟所内行情。
 - Bitget 的 `change24h`、Bybit 的 `price24hPcnt` 在代码里乘了 100；Gate 与 Binance 的百分比字段原样使用。展示出来的涨跌幅取决于上游字段的单位是否与该换算一致。
@@ -363,9 +418,9 @@ KPI 五块：命中套利机会、最高实时价差、DEX↔CEX 机会、CEX↔
 
 下面这些都还没做，按当前代码的缺口列出：
 
-1. **429 退避**：识别 429 与 `Retry-After`，对 GeckoTerminal / DexScreener 做冷却，避免 45 秒循环在限流后立刻重打。
+1. **429 退避**：识别 429 与 `Retry-After`，对 GeckoTerminal / DexScreener 做冷却，避免按间隔循环在限流后立刻重打。
 2. **DEX / CEX 分开刷新**：现在一轮里两类数据一起拉。CEX ticker 与链上池子可以不同间隔，减少 DEX 请求次数。
-3. **合约地址核对**：把 focus 代币地址和已知官方列表（现有 `CANONICAL_MINTS` 只覆盖 SOL/ETH/BNB/BTC 的少数地址）做系统性比对，而不是只在价差 > 50% 或紧盘口偏离时提示。
+3. **合约地址核对**：把 focus 代币地址和已知官方列表（现有 `CANONICAL_MINTS` 只覆盖 SOL/ETH/BNB/BTC 的少数地址）做系统性比对，而不是只在价差超过 `extreme_spread_pct` 或紧盘口偏离时提示。
 4. **充提状态**：查询各所该币充值、提现是否开放，避免把暂停充提的价差当成可搬的机会。
 5. **告警推送**：现在告警只体现在快照 `tags`、`stats.alerts` 和表格里。可加 Telegram 或桌面通知，在砸盘、高波动 LP、极端价差出现时推送。
 6. **手续费与深度**：用买一/卖一和订单簿估算扣费、滑点之后的净价差，而不是只比较最新价。

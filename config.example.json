@@ -1,0 +1,30 @@
+{
+  "min_liquidity_usd": 50000,
+  "min_volume_usd": 50000,
+  "scan_min_spread_pct": 1.0,
+  "display_min_spread_pct": 3.0,
+  "dump_5m_pct": -10.0,
+  "dump_1h_pct": -20.0,
+  "dump_24h_pct": -15.0,
+  "extreme_spread_pct": 50.0,
+  "hide_spread_pct": 100.0,
+  "high_turnover_5m": 0.3,
+  "high_turnover_1h": 1.0,
+  "high_move_5m_pct": 10.0,
+  "high_move_1h_pct": 15.0,
+  "refresh_interval_sec": 45,
+  "enabled_exchanges": [
+    "Binance",
+    "OKX",
+    "Bybit",
+    "Gate.io",
+    "Bitget"
+  ],
+  "enabled_chains": [
+    "ethereum",
+    "bsc",
+    "base",
+    "arbitrum",
+    "solana"
+  ]
+}

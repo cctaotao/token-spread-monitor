@@ -34,6 +34,7 @@
             <option value="60">60 秒</option>
           </select>
         </label>
+        <button type="button" class="btn" id="btnSettings">设置</button>
         <button type="button" class="btn btn-primary" id="btnRefresh">刷新扫描</button>
       </div>
     </header>
@@ -110,7 +111,7 @@
       </label>
       <label class="toggle">
         <input type="checkbox" id="hideCollision" checked />
-        <span>隐藏同名风险(&gt;100%)</span>
+        <span id="hideCollisionLabel">隐藏同名风险(&gt;100%)</span>
       </label>
     </section>
 
@@ -142,7 +143,116 @@
     </main>
   </div>
 
+  <div class="toast" id="toast" hidden></div>
   <div class="backdrop" id="backdrop" hidden></div>
+  <aside class="drawer settings-drawer" id="settingsDrawer" hidden>
+    <div class="drawer-head">
+      <div>
+        <div class="drawer-kicker">本地配置 · 保存后立即用于下一次扫描</div>
+        <h2>扫描设置</h2>
+      </div>
+      <button type="button" class="icon-btn" id="settingsClose" aria-label="关闭设置">×</button>
+    </div>
+    <form class="drawer-body settings-body" id="settingsForm">
+      <section class="settings-group">
+        <h3>扫描门槛</h3>
+        <div class="settings-grid">
+          <label class="field">
+            <span>最低 DEX 流动性 $</span>
+            <input type="number" id="cfgMinLiq" name="min_liquidity_usd" min="0" max="1000000000" step="1000" required />
+            <em>池子 TVL 低于此值不参与建行</em>
+          </label>
+          <label class="field">
+            <span>最低 24h 成交额 $</span>
+            <input type="number" id="cfgMinVol" name="min_volume_usd" min="0" max="1000000000" step="1000" required />
+            <em>CEX 交易对 24h 额低于此值不进对照盘口</em>
+          </label>
+          <label class="field">
+            <span>扫描入库价差下限 %</span>
+            <input type="number" id="cfgScanSpread" name="scan_min_spread_pct" min="0" max="1000" step="0.1" required />
+            <em>低于此值的价差不写入扫描结果</em>
+          </label>
+          <label class="field">
+            <span>看板上显示价差阈值 %</span>
+            <input type="number" id="cfgDisplaySpread" name="display_min_spread_pct" min="0" max="1000" step="0.1" required />
+            <em>表格与 KPI 的默认筛选，保存后同步到筛选栏</em>
+          </label>
+        </div>
+      </section>
+      <section class="settings-group">
+        <h3>异动与风险</h3>
+        <div class="settings-grid">
+          <label class="field">
+            <span>疑似砸盘 · 5 分钟跌幅 %</span>
+            <input type="number" id="cfgDump5m" name="dump_5m_pct" min="-100" max="0" step="0.5" required />
+            <em>请填负数，例如 -10</em>
+          </label>
+          <label class="field">
+            <span>疑似砸盘 · 1 小时跌幅 %</span>
+            <input type="number" id="cfgDump1h" name="dump_1h_pct" min="-100" max="0" step="0.5" required />
+            <em>请填负数，例如 -20</em>
+          </label>
+          <label class="field">
+            <span>疑似砸盘 · 24 小时跌幅 %</span>
+            <input type="number" id="cfgDump24h" name="dump_24h_pct" min="-100" max="0" step="0.5" required />
+            <em>CEX 侧使用，请填负数，例如 -15</em>
+          </label>
+          <label class="field">
+            <span>极端价差 / 同名风险 %</span>
+            <input type="number" id="cfgExtremeSpread" name="extreme_spread_pct" min="1" max="10000" step="1" required />
+            <em>价差高于此值标记「同名风险/核对合约」</em>
+          </label>
+          <label class="field">
+            <span>隐藏同名风险阈值 %</span>
+            <input type="number" id="cfgHideSpread" name="hide_spread_pct" min="1" max="10000" step="1" required />
+            <em>仅影响看板隐藏，不改变扫描入库</em>
+          </label>
+          <label class="field">
+            <span>高波动 LP · 5 分钟换手</span>
+            <input type="number" id="cfgTurnover5m" name="high_turnover_5m" min="0" max="100" step="0.05" required />
+            <em>5 分钟成交 / TVL，默认 0.30 即 30%</em>
+          </label>
+          <label class="field">
+            <span>高波动 LP · 1 小时换手</span>
+            <input type="number" id="cfgTurnover1h" name="high_turnover_1h" min="0" max="100" step="0.05" required />
+            <em>1 小时成交 / TVL，默认 1.0</em>
+          </label>
+          <label class="field">
+            <span>DEX 异动 · 5 分钟涨跌 %</span>
+            <input type="number" id="cfgMove5m" name="high_move_5m_pct" min="0" max="1000" step="0.5" required />
+            <em>绝对值达到此值视为急涨急跌</em>
+          </label>
+          <label class="field">
+            <span>DEX 异动 · 1 小时涨跌 %</span>
+            <input type="number" id="cfgMove1h" name="high_move_1h_pct" min="0" max="1000" step="0.5" required />
+            <em>绝对值达到此值视为 1 小时急涨急跌</em>
+          </label>
+        </div>
+      </section>
+      <section class="settings-group">
+        <h3>刷新与范围</h3>
+        <div class="settings-grid">
+          <label class="field">
+            <span>后台扫描间隔（秒）</span>
+            <input type="number" id="cfgRefresh" name="refresh_interval_sec" min="15" max="600" step="5" required />
+            <em>建议不少于 30 秒。GeckoTerminal 免费额度约 30 次/分钟，间隔过短容易被限流</em>
+          </label>
+        </div>
+        <div class="field checks settings-checks">
+          <span>启用的交易所（至少一家）</span>
+          <div class="check-row" id="cfgExChecks"></div>
+        </div>
+        <div class="field checks settings-checks">
+          <span>启用的链（至少一条）</span>
+          <div class="check-row" id="cfgChainChecks"></div>
+        </div>
+      </section>
+    </form>
+    <div class="settings-foot">
+      <button type="button" class="btn" id="btnRestore">恢复默认</button>
+      <button type="button" class="btn btn-primary" id="btnSaveSettings">保存并扫描</button>
+    </div>
+  </aside>
   <aside class="drawer" id="drawer" hidden>
     <div class="drawer-head">
       <div>
