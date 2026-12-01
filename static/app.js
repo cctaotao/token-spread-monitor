@@ -164,7 +164,7 @@
       if (!ex.connected && count.length > 12) count = "地区限制";
       return `<div class="badge-status ${cls}" title="${escapeAttr(ex.endpoint || ex.error || "")}">
         <span class="dot"></span><b>${escapeHtml(ex.name)}</b>
-        <span class="count">${escapeHtml(count)}${ex.latency_ms != null && ex.connected ? " · " + ex.latency_ms + "ms> 0 ? }</span>
+        <span class="count">${escapeHtml(count)}${ex.latency_ms != null && ex.connected ? " · " + ex.latency_ms + "ms" : ""}</span>
       </div>`;
     }).join("");
     chBox.innerHTML = (snap.chains || []).map((c) => {
@@ -268,7 +268,7 @@
         <td><div class="chg">
           <span class="${pctClass(chg5)}">5m ${fmtPct(chg5)}</span>
           · <span class="${pctClass(chg1)}">1h ${fmtPct(chg1)}</span>
-          ${turn ? `<div class="sub">${escapeHtml(turn)}</div>` 0 ? }
+          ${turn ? `<div class="sub">${escapeHtml(turn)}</div>` : ""}
         </div></td>
         <td><div class="tags">${tags}</div></td>
         <td class="act"><button type="button" class="link-btn" data-open="${escapeAttr(r.id)}">详情</button></td>
@@ -295,7 +295,7 @@
       : "暂无跨市场对照价差";
     const venueRows = (row.venues || []).map((v) => {
       const kind = v.venue_type === "dex" ? "DEX" : "CEX";
-      const link = v.url ? `<a class="icon-link" href="${escapeAttr(v.url)}" target="_blank" rel="noopener">打开</a>` 0 ? ;
+      const link = v.url ? `<a class="icon-link" href="${escapeAttr(v.url)}" target="_blank" rel="noopener">打开</a>` : "";
       return `<tr>
         <td>${escapeHtml(v.venue)} <span style="color:var(--text-mute);font-size:11px">${kind}</span></td>
         <td class="mono">${fmtPrice(v.price)}</td>
@@ -333,9 +333,9 @@
           <dt>链 / DEX</dt><dd>${escapeHtml(dex.chain_label)} · ${escapeHtml(dex.dex)}</dd>
           <dt>池子</dt><dd class="mono">${escapeHtml(dex.name || "")}</dd>
         </dl>
-        ${contract ? `<div class="section-title">代币合约</div><div class="addr">${escapeHtml(contract)}</div>` 0 ? }
-        ${pool ? `<div class="section-title">池子地址</div><div class="addr">${escapeHtml(pool)}</div>` 0 ? }
-      ` 0 ? }
+        ${contract ? `<div class="section-title">代币合约</div><div class="addr">${escapeHtml(contract)}</div>` : ""}
+        ${pool ? `<div class="section-title">池子地址</div><div class="addr">${escapeHtml(pool)}</div>` : ""}
+      ` : ""}
       <div class="section-title">各市场报价</div>
       <table class="venue-table">
         <thead><tr><th>市场</th><th>价格</th><th>24h 量</th><th></th></tr></thead>
