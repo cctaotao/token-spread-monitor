@@ -11,20 +11,17 @@ from typing import Any
 import httpx
 
 from .cex_clients import CexTicker, ExchangeStatus, fetch_all_cex
+from .config import settings
 from .dex_clients import DexPool, STABLES, fetch_all_dex, map_to_cex_symbol
 
 TZ_TAIPEI = timezone(timedelta(hours=8))
 
-# Backend keeps a slightly looser set so the UI can raise/lower the threshold.
-SCAN_MIN_SPREAD = 1.0
-DUMP_5M = -10.0
-DUMP_1H = -20.0
-HIGH_MOVE_5M = 10.0
-HIGH_MOVE_1H = 15.0
-HIGH_TURNOVER_5M = 0.30  # 5m volume / TVL
-HIGH_TURNOVER_1H = 1.0
-EXTREME_SPREAD = 50.0
-HIDE_SPREAD = 100.0
+# Assist-only thresholds that are not exposed in the settings panel.
+DUMP_ASSIST_SPREAD = 20.0
+DUMP_ASSIST_5M = -8.0
+HIGH_LP_MOVE_5M = 8.0
+HIGH_LP_TURNOVER_ASSIST = 0.10
+CEX_REVIEW_SPREAD = 15.0
 
 
 def _now_taipei() -> datetime:
@@ -82,6 +79,7 @@ def _tags_for(
     vol_tvl_5m: float | None,
     vol_tvl_1h: float | None,
     is_dex: bool,
+    cfg: dict[str, Any],
 ) -> list[str]:
     tags: list[str] = []
     if mode == "dex-cex":
@@ -92,27 +90,27 @@ def _tags_for(
         tags.append("DEX异动")
 
     dump = False
-    if change_5m is not None and change_5m <= DUMP_5M:
+    if change_5m is not None and change_5m <= cfg["dump_5m_pct"]:
         dump = True
-    if change_1h is not None and change_1h <= DUMP_1H:
+    if change_1h is not None and change_1h <= cfg["dump_1h_pct"]:
         dump = True
-    if spread is not None and spread >= 20 and change_5m is not None and change_5m <= -8:
+    if spread is not None and spread >= DUMP_ASSIST_SPREAD and change_5m is not None and change_5m <= DUMP_ASSIST_5M:
         dump = True
     if dump:
         tags.append("高危异动/疑似砸盘")
 
     high_lp = False
     if is_dex:
-        if vol_tvl_5m is not None and vol_tvl_5m >= HIGH_TURNOVER_5M:
+        if vol_tvl_5m is not None and vol_tvl_5m >= cfg["high_turnover_5m"]:
             high_lp = True
-        if vol_tvl_1h is not None and vol_tvl_1h >= HIGH_TURNOVER_1H:
+        if vol_tvl_1h is not None and vol_tvl_1h >= cfg["high_turnover_1h"]:
             high_lp = True
-        if change_5m is not None and abs(change_5m) >= 8 and (vol_tvl_5m or 0) >= 0.1:
+        if change_5m is not None and abs(change_5m) >= HIGH_LP_MOVE_5M and (vol_tvl_5m or 0) >= HIGH_LP_TURNOVER_ASSIST:
             high_lp = True
     if high_lp:
         tags.append("高波动LP")
 
-    if spread is not None and spread > EXTREME_SPREAD:
+    if spread is not None and spread > cfg["extreme_spread_pct"]:
         tags.append("同名风险/核对合约")
     return tags
 
@@ -170,18 +168,20 @@ def _cex_cluster(ticks: list[CexTicker]) -> tuple[float, bool]:
     return med, tight
 
 
-def _sharp_move(p: DexPool) -> bool:
-    if p.change_5m is not None and abs(p.change_5m) >= HIGH_MOVE_5M:
+def _sharp_move(p: DexPool, cfg: dict[str, Any]) -> bool:
+    if p.change_5m is not None and abs(p.change_5m) >= cfg["high_move_5m_pct"]:
         return True
-    if p.change_1h is not None and abs(p.change_1h) >= HIGH_MOVE_1H:
+    if p.change_1h is not None and abs(p.change_1h) >= cfg["high_move_1h_pct"]:
         return True
     vol_tvl_5m = (p.volume_5m / p.tvl_usd) if p.tvl_usd > 0 else 0.0
-    if vol_tvl_5m >= HIGH_TURNOVER_5M and p.change_5m is not None and abs(p.change_5m) >= 5:
+    if vol_tvl_5m >= cfg["high_turnover_5m"] and p.change_5m is not None and abs(p.change_5m) >= 5:
         return True
     return False
 
 
-def build_cex_cex(exchanges: list[ExchangeStatus], min_volume: float, min_spread: float) -> list[dict[str, Any]]:
+def build_cex_cex(exchanges: list[ExchangeStatus], cfg: dict[str, Any]) -> list[dict[str, Any]]:
+    min_volume = float(cfg["min_volume_usd"])
+    min_spread = float(cfg["scan_min_spread_pct"])
     book: dict[str, list[CexTicker]] = defaultdict(list)
     for ex in exchanges:
         if not ex.connected:
@@ -207,11 +207,11 @@ def build_cex_cex(exchanges: list[ExchangeStatus], min_volume: float, min_spread
         # Use the larger |24h change| as a weak CEX-side anomaly hint
         changes = [t.change_24h for t in ticks if t.change_24h is not None]
         change_24 = max(changes, key=lambda x: abs(x)) if changes else None
-        tags = _tags_for("cex-cex", spread, None, change_24, None, None, is_dex=False)
+        tags = _tags_for("cex-cex", spread, None, change_24, None, None, is_dex=False, cfg=cfg)
         # Sharp 24h dump across venues
-        if change_24 is not None and change_24 <= -15 and "高危异动/疑似砸盘" not in tags:
+        if change_24 is not None and change_24 <= cfg["dump_24h_pct"] and "高危异动/疑似砸盘" not in tags:
             tags.append("高危异动/疑似砸盘")
-        if 15 <= spread <= EXTREME_SPREAD and "同名风险/核对合约" not in tags:
+        if CEX_REVIEW_SPREAD <= spread <= cfg["extreme_spread_pct"] and "同名风险/核对合约" not in tags:
             tags.append("建议核对合约")
         rows.append(
             {
@@ -245,10 +245,11 @@ def build_cex_cex(exchanges: list[ExchangeStatus], min_volume: float, min_spread
 def build_dex_rows(
     pools: list[DexPool],
     exchanges: list[ExchangeStatus],
-    min_liquidity: float,
-    min_volume: float,
-    min_spread: float,
+    cfg: dict[str, Any],
 ) -> list[dict[str, Any]]:
+    min_liquidity = float(cfg["min_liquidity_usd"])
+    min_volume = float(cfg["min_volume_usd"])
+    min_spread = float(cfg["scan_min_spread_pct"])
     cex_book: dict[str, list[CexTicker]] = defaultdict(list)
     for ex in exchanges:
         if not ex.connected:
@@ -275,7 +276,7 @@ def build_dex_rows(
         vol_tvl_1h = (p.volume_1h / p.tvl_usd) if p.tvl_usd > 0 else None
 
         # Skip stale / dust pools when trying to form a DEX↔CEX quote.
-        dex_vol_ok = p.volume_24h >= max(10_000.0, min(min_volume, 50_000.0) * 0.2)
+        dex_vol_ok = p.volume_24h >= max(10_000.0, min_volume * 0.2)
         if ticks and dex_vol_ok:
             # Best arb: DEX vs the CEX that maximizes spread
             best_spread = -1.0
@@ -301,20 +302,20 @@ def build_dex_rows(
             # Tight CEX book + a quietly-divergent DEX price is almost always a ticker collision,
             # not a tradable 30%+ SOL/ETH arb. Real dumps usually print a sharp 5m/1h move.
             p._collision = bool(
-                ((tight and rel > 0.12) or _noncanonical(p)) and not _sharp_move(p)
+                ((tight and rel > 0.12) or _noncanonical(p)) and not _sharp_move(p, cfg)
             )  # type: ignore[attr-defined]
         else:
             p._arb_buy = p._arb_sell = None  # type: ignore[attr-defined]
             p._arb_spread = None  # type: ignore[attr-defined]
             # DEX-only anomaly?
             is_anomaly = False
-            if p.change_5m is not None and abs(p.change_5m) >= HIGH_MOVE_5M:
+            if p.change_5m is not None and abs(p.change_5m) >= cfg["high_move_5m_pct"]:
                 is_anomaly = True
-            if p.change_1h is not None and abs(p.change_1h) >= HIGH_MOVE_1H:
+            if p.change_1h is not None and abs(p.change_1h) >= cfg["high_move_1h_pct"]:
                 is_anomaly = True
-            if vol_tvl_5m is not None and vol_tvl_5m >= HIGH_TURNOVER_5M:
+            if vol_tvl_5m is not None and vol_tvl_5m >= cfg["high_turnover_5m"]:
                 is_anomaly = True
-            if vol_tvl_1h is not None and vol_tvl_1h >= HIGH_TURNOVER_1H:
+            if vol_tvl_1h is not None and vol_tvl_1h >= cfg["high_turnover_1h"]:
                 is_anomaly = True
             if is_anomaly:
                 candidates.append((p, None, None, "dex-move"))
@@ -329,7 +330,7 @@ def build_dex_rows(
 
     def _usable(pool: DexPool) -> bool:
         sp = float(getattr(pool, "_arb_spread", 0) or 0)
-        return sp >= min_spread or _sharp_move(pool)
+        return sp >= min_spread or _sharp_move(pool, cfg)
 
     best_dex_cex: dict[tuple[str, str], DexPool] = {}
     for key, plist in grouped.items():
@@ -354,7 +355,7 @@ def build_dex_rows(
         vol_tvl_1h = (p.volume_1h / p.tvl_usd) if p.tvl_usd > 0 else None
         turnover_24h = (p.volume_24h / p.tvl_usd) if p.tvl_usd > 0 else None
         mode = "dex-cex" if (spread is not None and buy is not None and sell is not None) else "dex-move"
-        tags = _tags_for(mode, spread, p.change_5m, p.change_1h, vol_tvl_5m, vol_tvl_1h, is_dex=True)
+        tags = _tags_for(mode, spread, p.change_5m, p.change_1h, vol_tvl_5m, vol_tvl_1h, is_dex=True, cfg=cfg)
         if getattr(p, "_collision", False) and "同名风险/核对合约" not in tags:
             tags.append("同名风险/核对合约")
         buy_pay = _dex_venue_payload(buy) if isinstance(buy, DexPool) else (_venue_payload(buy) if buy else _dex_venue_payload(p))
@@ -420,7 +421,7 @@ def build_dex_rows(
         vol_tvl_5m = (p.volume_5m / p.tvl_usd) if p.tvl_usd > 0 else None
         vol_tvl_1h = (p.volume_1h / p.tvl_usd) if p.tvl_usd > 0 else None
         turnover_24h = (p.volume_24h / p.tvl_usd) if p.tvl_usd > 0 else None
-        tags = _tags_for("dex-move", None, p.change_5m, p.change_1h, vol_tvl_5m, vol_tvl_1h, is_dex=True)
+        tags = _tags_for("dex-move", None, p.change_5m, p.change_1h, vol_tvl_5m, vol_tvl_1h, is_dex=True, cfg=cfg)
         rows.append(
             {
                 "id": f"move-{p.chain}-{p.focus_symbol}-{p.pool_address[:10]}",
@@ -494,7 +495,6 @@ class Scanner:
         self.scanning = False
         self.snapshot: dict[str, Any] = self._empty_snapshot("尚未扫描")
         self._task: asyncio.Task[None] | None = None
-        self._interval = 45
 
     def _empty_snapshot(self, message: str = "") -> dict[str, Any]:
         return {
@@ -524,10 +524,11 @@ class Scanner:
         return data
 
     async def loop(self) -> None:
-        # First scan immediately, then refresh on an interval.
+        # First scan immediately, then refresh on the configured interval.
         await self.scan()
         while True:
-            await asyncio.sleep(self._interval)
+            interval = max(15, int(settings.get()["refresh_interval_sec"]))
+            await asyncio.sleep(interval)
             try:
                 await self.scan()
             except Exception:  # noqa: BLE001
@@ -540,26 +541,22 @@ class Scanner:
             self.scanning = True
         t0 = time.perf_counter()
         try:
+            cfg = settings.get()
             async with httpx.AsyncClient(
                 limits=httpx.Limits(max_connections=20, max_keepalive_connections=10),
                 headers={"User-Agent": "Mozilla/5.0 (compatible; TegunSpreadMonitor/1.0; +local)"},
             ) as client:
-                exchanges = await fetch_all_cex(client)
+                exchanges = await fetch_all_cex(client, enabled=cfg["enabled_exchanges"])
                 extra_queries = _top_cex_symbols(exchanges, limit=18)
-                pools, chain_status = await fetch_all_dex(client, extra_queries=extra_queries)
+                pools, chain_status = await fetch_all_dex(
+                    client, extra_queries=extra_queries, enabled=cfg["enabled_chains"]
+                )
 
-            # Default scan-time volume filter is applied when building rows,
-            # but we also report raw connected symbol counts.
-            min_volume = 50_000.0
-            min_liquidity = 50_000.0
-            cex_rows = build_cex_cex(exchanges, min_volume=min_volume, min_spread=SCAN_MIN_SPREAD)
-            dex_rows = build_dex_rows(
-                pools,
-                exchanges,
-                min_liquidity=min_liquidity,
-                min_volume=min_volume,
-                min_spread=SCAN_MIN_SPREAD,
-            )
+            # Scan-time filters come from the persisted dashboard settings.
+            min_volume = float(cfg["min_volume_usd"])
+            display_min = float(cfg["display_min_spread_pct"])
+            cex_rows = build_cex_cex(exchanges, cfg)
+            dex_rows = build_dex_rows(pools, exchanges, cfg)
             rows = cex_rows + dex_rows
             rows.sort(key=lambda r: (r["spread_pct"] is None, -(r["spread_pct"] or 0)))
 
@@ -570,11 +567,10 @@ class Scanner:
                     for t in ("高危异动/疑似砸盘", "高波动LP", "同名风险/核对合约")
                 ) or r.get("mode") == "dex-move"
 
-            arb_dex = [r for r in rows if r["mode"] == "dex-cex" and (r.get("spread_pct") or 0) >= 3]
-            arb_cex = [r for r in rows if r["mode"] == "cex-cex" and (r.get("spread_pct") or 0) >= 3]
+            arb_dex = [r for r in rows if r["mode"] == "dex-cex" and (r.get("spread_pct") or 0) >= display_min]
+            arb_cex = [r for r in rows if r["mode"] == "cex-cex" and (r.get("spread_pct") or 0) >= display_min]
             spreads = [r["spread_pct"] for r in rows if r.get("spread_pct") is not None]
-            # Count filtered (>=3%, and not the >100% collision if we want raw — keep raw here)
-            opportunities = [r for r in rows if (r.get("spread_pct") or 0) >= 3]
+            opportunities = [r for r in rows if (r.get("spread_pct") or 0) >= display_min]
 
             for ex in exchanges:
                 if ex.connected:
@@ -628,6 +624,7 @@ class Scanner:
                     "chain_connected": sum(1 for c in chain_status if c.connected),
                     "chain_total": len(chain_status),
                 },
+                "scan_config": cfg,
             }
             self.snapshot = snapshot
             return snapshot

@@ -19,8 +19,11 @@
     minVol: 50000,
     search: "",
     hideCollision: true,
+    hideSpread: 100,
     exchanges: new Set(EXCHANGES),
     chains: new Set(CHAINS.map((c) => c.id)),
+    config: null,
+    defaults: null,
     sortKey: "spread_pct",
     sortDir: "desc",
     selectedId: null,
@@ -117,7 +120,7 @@
       if (row.mode !== "dex-move") {
         if (row.spread_pct == null || row.spread_pct < state.minSpread) return false;
       }
-      if (state.hideCollision && (row.spread_pct || 0) > 100) return false;
+      if (state.hideCollision && (row.spread_pct || 0) > state.hideSpread) return false;
       if (!passesVolume(row)) return false;
       if (!venueInvolves(row, state.exchanges, state.chains)) return false;
       if (q) {
@@ -159,17 +162,20 @@
     const exBox = $("exStatus");
     const chBox = $("chainStatus");
     exBox.innerHTML = (snap.exchanges || []).map((ex) => {
-      const cls = ex.connected ? "on" : "off";
+      const disabled = !ex.connected && String(ex.error || "").includes("设置中关闭");
+      const cls = ex.connected ? "on" : (disabled ? "off muted" : "off");
       let count = ex.connected ? `${ex.symbol_count || 0} 个交易对` : (ex.error || "未连接");
-      if (!ex.connected && count.length > 12) count = "地区限制";
+      if (disabled) count = "已关闭";
+      else if (!ex.connected && count.length > 12) count = "地区限制";
       return `<div class="badge-status ${cls}" title="${escapeAttr(ex.endpoint || ex.error || "")}">
         <span class="dot"></span><b>${escapeHtml(ex.name)}</b>
         <span class="count">${escapeHtml(count)}${ex.latency_ms != null && ex.connected ? " · " + ex.latency_ms + "ms" : ""}</span>
       </div>`;
     }).join("");
     chBox.innerHTML = (snap.chains || []).map((c) => {
-      const cls = c.connected ? "on" : "off";
-      const count = c.connected ? `${c.pool_count || 0} 个池` : (c.error || "未连接");
+      const disabled = !c.connected && String(c.error || "").includes("设置中关闭");
+      const cls = c.connected ? "on" : (disabled ? "off muted" : "off");
+      const count = disabled ? "已关闭" : (c.connected ? `${c.pool_count || 0} 个池` : (c.error || "未连接"));
       return `<div class="badge-status ${cls}" title="${escapeAttr((c.sources || []).join(", "))}">
         <span class="dot"></span><b>${escapeHtml(c.label)}</b>
         <span class="count">${escapeHtml(String(count))}</span>
@@ -283,6 +289,7 @@
   function openDrawer(id) {
     const row = findRow(id);
     if (!row) return;
+    closeSettings();
     state.selectedId = id;
     const drawer = $("drawer");
     const backdrop = $("backdrop");
@@ -416,6 +423,212 @@
     chRow.innerHTML = CHAINS.map((c) =>
       `<label><input type="checkbox" data-chain="${c.id}" checked /> ${c.label}</label>`
     ).join("");
+    const cfgEx = $("cfgExChecks");
+    if (cfgEx) {
+      cfgEx.innerHTML = EXCHANGES.map((n) =>
+        `<label><input type="checkbox" data-ex="${n}" checked /> ${n}</label>`
+      ).join("");
+    }
+    const cfgCh = $("cfgChainChecks");
+    if (cfgCh) {
+      cfgCh.innerHTML = CHAINS.map((c) =>
+        `<label><input type="checkbox" data-chain="${c.id}" checked /> ${c.label}</label>`
+      ).join("");
+    }
+  }
+
+
+  const CFG_FIELDS = [
+    ["cfgMinLiq", "min_liquidity_usd"],
+    ["cfgMinVol", "min_volume_usd"],
+    ["cfgScanSpread", "scan_min_spread_pct"],
+    ["cfgDisplaySpread", "display_min_spread_pct"],
+    ["cfgDump5m", "dump_5m_pct"],
+    ["cfgDump1h", "dump_1h_pct"],
+    ["cfgDump24h", "dump_24h_pct"],
+    ["cfgExtremeSpread", "extreme_spread_pct"],
+    ["cfgHideSpread", "hide_spread_pct"],
+    ["cfgTurnover5m", "high_turnover_5m"],
+    ["cfgTurnover1h", "high_turnover_1h"],
+    ["cfgMove5m", "high_move_5m_pct"],
+    ["cfgMove1h", "high_move_1h_pct"],
+    ["cfgRefresh", "refresh_interval_sec"],
+  ];
+
+  let toastTimer = null;
+  function showToast(message, kind) {
+    const el = $("toast");
+    el.hidden = false;
+    el.className = "toast " + (kind || "ok");
+    el.textContent = message;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { el.hidden = true; }, 3600);
+  }
+
+  function clearFieldErrors() {
+    document.querySelectorAll("#settingsForm input.invalid").forEach((el) => el.classList.remove("invalid"));
+    document.querySelectorAll("#settingsForm .field-error").forEach((el) => el.remove());
+  }
+
+  function showFieldErrors(errors) {
+    clearFieldErrors();
+    const nameToId = Object.fromEntries(CFG_FIELDS.map(([id, name]) => [name, id]));
+    nameToId.enabled_exchanges = "cfgExChecks";
+    nameToId.enabled_chains = "cfgChainChecks";
+    Object.entries(errors || {}).forEach(([key, msg]) => {
+      const id = nameToId[key];
+      const input = id ? $(id) : null;
+      const host = input ? (input.closest(".field") || input.parentElement) : null;
+      if (input && input.tagName === "INPUT") input.classList.add("invalid");
+      if (host) {
+        const err = document.createElement("div");
+        err.className = "field-error";
+        err.textContent = msg;
+        host.appendChild(err);
+      }
+    });
+  }
+
+  function fillSettingsForm(cfg) {
+    if (!cfg) return;
+    CFG_FIELDS.forEach(([id, key]) => {
+      const el = $(id);
+      if (el) el.value = cfg[key];
+    });
+    document.querySelectorAll("#cfgExChecks input").forEach((el) => {
+      el.checked = (cfg.enabled_exchanges || []).includes(el.dataset.ex);
+    });
+    document.querySelectorAll("#cfgChainChecks input").forEach((el) => {
+      el.checked = (cfg.enabled_chains || []).includes(el.dataset.chain);
+    });
+    clearFieldErrors();
+  }
+
+  function readSettingsForm() {
+    const cfg = {};
+    CFG_FIELDS.forEach(([id, key]) => {
+      cfg[key] = Number($(id).value);
+    });
+    cfg.enabled_exchanges = [...document.querySelectorAll("#cfgExChecks input:checked")].map((i) => i.dataset.ex);
+    cfg.enabled_chains = [...document.querySelectorAll("#cfgChainChecks input:checked")].map((i) => i.dataset.chain);
+    return cfg;
+  }
+
+  function syncFilterBar(cfg) {
+    if (!cfg) return;
+    state.minSpread = Number(cfg.display_min_spread_pct) || 0;
+    state.minLiq = Number(cfg.min_liquidity_usd) || 0;
+    state.minVol = Number(cfg.min_volume_usd) || 0;
+    state.hideSpread = Number(cfg.hide_spread_pct) || 100;
+    state.exchanges = new Set(cfg.enabled_exchanges || EXCHANGES);
+    state.chains = new Set(cfg.enabled_chains || CHAINS.map((c) => c.id));
+    if ($("minSpread")) $("minSpread").value = String(state.minSpread);
+    if ($("minLiq")) $("minLiq").value = String(state.minLiq);
+    if ($("minVol")) $("minVol").value = String(state.minVol);
+    const hideLabel = $("hideCollisionLabel");
+    if (hideLabel) hideLabel.textContent = "隐藏同名风险(>" + state.hideSpread + "%)";
+    document.querySelectorAll("#exChecks input").forEach((el) => {
+      el.checked = state.exchanges.has(el.dataset.ex);
+    });
+    document.querySelectorAll("#chainChecks input").forEach((el) => {
+      el.checked = state.chains.has(el.dataset.chain);
+    });
+  }
+
+  function applyLoadedConfig(payload) {
+    const cfg = payload && payload.config;
+    if (!cfg) return;
+    state.config = cfg;
+    state.defaults = payload.defaults || state.defaults;
+    fillSettingsForm(cfg);
+    syncFilterBar(cfg);
+    if (payload.warnings && payload.warnings.length) {
+      showToast(payload.warnings.join(" "), "err");
+    }
+  }
+
+  async function loadConfig() {
+    try {
+      const res = await fetch("/api/config", { cache: "no-store" });
+      const data = await res.json();
+      applyLoadedConfig(data);
+      return data;
+    } catch (err) {
+      showToast("无法读取设置: " + err.message, "err");
+      return null;
+    }
+  }
+
+  function openSettings() {
+    closeDrawer();
+    fillSettingsForm(state.config);
+    $("settingsDrawer").hidden = false;
+    $("backdrop").hidden = false;
+    document.body.dataset.drawer = "open";
+  }
+
+  function closeSettings() {
+    $("settingsDrawer").hidden = true;
+    if ($("drawer").hidden) {
+      $("backdrop").hidden = true;
+      document.body.dataset.drawer = "";
+    }
+    clearFieldErrors();
+  }
+
+  function closeOverlays() {
+    closeSettings();
+    closeDrawer();
+  }
+
+  async function saveSettings() {
+    const btn = $("btnSaveSettings");
+    btn.disabled = true;
+    clearFieldErrors();
+    try {
+      const res = await fetch("/api/config", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(readSettingsForm()),
+      });
+      const data = await res.json();
+      if (!res.ok || data.ok === false) {
+        showFieldErrors(data.errors || {});
+        showToast(data.message || "设置未保存，请检查输入", "err");
+        return;
+      }
+      applyLoadedConfig(data);
+      const extra = (data.warnings && data.warnings.length) ? " " + data.warnings.join(" ") : "";
+      showToast((data.message || "设置已保存") + extra, data.warnings && data.warnings.length ? "err" : "ok");
+      closeSettings();
+      await triggerRefresh();
+    } catch (err) {
+      showToast("保存失败: " + err.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  async function restoreDefaults() {
+    const btn = $("btnRestore");
+    btn.disabled = true;
+    clearFieldErrors();
+    try {
+      const res = await fetch("/api/config/reset", { method: "POST" });
+      const data = await res.json();
+      if (!res.ok || data.ok === false) {
+        showToast(data.message || "恢复默认失败", "err");
+        return;
+      }
+      applyLoadedConfig(data);
+      showToast(data.message || "已恢复默认设置", "ok");
+      closeSettings();
+      await triggerRefresh();
+    } catch (err) {
+      showToast("恢复默认失败: " + err.message, "err");
+    } finally {
+      btn.disabled = false;
+    }
   }
 
   function bind() {
@@ -474,9 +687,13 @@
       if (id) openDrawer(id);
     });
     $("drawerClose").addEventListener("click", closeDrawer);
-    $("backdrop").addEventListener("click", closeDrawer);
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeDrawer(); });
+    $("backdrop").addEventListener("click", closeOverlays);
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeOverlays(); });
     $("btnRefresh").addEventListener("click", triggerRefresh);
+    $("btnSettings").addEventListener("click", openSettings);
+    $("settingsClose").addEventListener("click", closeSettings);
+    $("btnSaveSettings").addEventListener("click", saveSettings);
+    $("btnRestore").addEventListener("click", restoreDefaults);
     $("refreshInterval").addEventListener("change", (e) => {
       state.refreshMs = Number(e.target.value) * 1000;
       setupTimer();
@@ -491,6 +708,7 @@
 
   async function boot() {
     bind();
+    await loadConfig();
     setupTimer();
     await fetchSnapshot();
     // If first snapshot isn't ready yet, poll tightly until it is.
